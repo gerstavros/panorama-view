@@ -1,4 +1,3 @@
-
 'use strict';
 
 import {addon} from './addon.js';
@@ -17,14 +16,14 @@ export async function handleCommands(command) {
 		}
 		case 'next_group': {
 			const windowId = (await browser.windows.getCurrent()).id;
-			const groups = await browser.sessions.getWindowValue(windowId, 'groups');
+			const groups = await addon.tabGroups.query({windowId: windowId});
 
-			let activeGroup = (await browser.sessions.getWindowValue(windowId, 'activeGroup'));
+			let activeGroup = await addon.tabGroups.getActiveId(windowId);
 			let activeIndex = groups.findIndex(function(group){ return group.id === activeGroup; });
 			let newIndex = (activeIndex + 1) % groups.length;
 
 			activeGroup = groups[newIndex].id;
-			await browser.sessions.setWindowValue(windowId, 'activeGroup', activeGroup);
+			await addon.tabGroups.setActiveId(windowId, activeGroup);
 
 			await core.toggleVisibleTabs(windowId, activeGroup, true);
 
@@ -32,15 +31,15 @@ export async function handleCommands(command) {
 		}
 		case 'previous_group': {
 			const windowId = (await browser.windows.getCurrent()).id;
-			const groups = await browser.sessions.getWindowValue(windowId, 'groups');
+			const groups = await addon.tabGroups.query({windowId: windowId});
 
-			let activeGroup = (await browser.sessions.getWindowValue(windowId, 'activeGroup'));
+			let activeGroup = await addon.tabGroups.getActiveId(windowId);
 			let activeIndex = groups.findIndex(function(group){ return group.id === activeGroup; });
 			let newIndex = activeIndex - 1;
 			    newIndex = (newIndex < 0) ? groups.length-1 : newIndex;
 
 			activeGroup = groups[newIndex].id;
-			await browser.sessions.setWindowValue(windowId, 'activeGroup', activeGroup);
+			await addon.tabGroups.setActiveId(windowId, activeGroup);
 
 			await core.toggleVisibleTabs(windowId, activeGroup, true);
 

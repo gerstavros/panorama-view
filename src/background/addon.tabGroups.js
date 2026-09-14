@@ -1,4 +1,3 @@
-
 'use strict';
 
 import * as core from './core.js'
@@ -9,25 +8,24 @@ import Mutex from '/common/mutex.js'
 
 // internal
 let groupUuid = 0;
-let groups    = []; // cache
+let groups    = []; // active groups (currently open windows)
+let archivedGroups = []; // groups from closed windows, kept for potential window restore
 let groupLock = new Mutex();
+
+// Storage keys for browser.storage.local (persistent, survives window close)
+const STORAGE_GROUPS   = 'pvGroups';
+const STORAGE_ARCHIVED = 'pvArchivedGroups';
+const STORAGE_ACTIVE   = 'pvActiveGroups';
 
 function newGroupId() {
 	return groupUuid += 1;
 }
 
 async function saveGroups() {
-	const windows = await browser.windows.getAll({});
-
-	await Promise.all(windows.map(async(window) => {
-		let windowGroups = [];
-		for (const group of groups) {
-			if (group.windowId == window.id) {
-				windowGroups.push(group);
-			}
-		}
-		await browser.sessions.setWindowValue(window.id, 'groups', windowGroups);
-	}));
+	await browser.storage.local.set({
+		[STORAGE_GROUPS]:   groups,
+		[STORAGE_ARCHIVED]: archivedGroups
+	});
 }
 
 function sanitizeGroup(group) {
@@ -40,6 +38,7 @@ function sanitizeGroup(group) {
 		lastAccessed:  group.lastAccessed, // temporary
 	}
 }
+
 // ----
 
 export async function setActiveId(windowId, groupId) {
@@ -49,38 +48,139 @@ export async function setActiveId(windowId, groupId) {
 		return undefined;
 	}
 	await unlock();
-	return browser.sessions.setWindowValue(windowId, 'activeGroup', groupId);
+
+	let data = await browser.storage.local.get(STORAGE_ACTIVE);
+	let activeGroups = data[STORAGE_ACTIVE] || {};
+	activeGroups[String(windowId)] = groupId;
+	await browser.storage.local.set({ [STORAGE_ACTIVE]: activeGroups });
 }
 
 export async function getActiveId(windowId) {
-	return browser.sessions.getWindowValue(windowId, 'activeGroup');
+	let data = await browser.storage.local.get(STORAGE_ACTIVE);
+	let activeGroups = data[STORAGE_ACTIVE] || {};
+	return activeGroups[String(windowId)];
 }
 
+// Reclaim archived groups whose tab groupIds match restored tabs in a window.
+async function reclaimArchivedGroupsForWindow(window) {
+	const tabs = await browser.tabs.query({windowId: window.id});
+	const tabGroupIds = new Set();
+
+	for (const tab of tabs) {
+		try {
+			const groupId = await addon_tabs.getGroupId(tab.id);
+			if (groupId !== undefined && groupId !== null && groupId !== -1) {
+				tabGroupIds.add(groupId);
+			}
+		} catch (error) {
+			// Tab may not exist yet
+		}
+	}
+
+	if (tabGroupIds.size === 0) return;
+
+	const reclaimed = archivedGroups.filter(g => tabGroupIds.has(g.id));
+	if (reclaimed.length === 0) return;
+
+	for (const g of reclaimed) {
+		g.windowId = window.id;
+		if (g.id > groupUuid) {
+			groupUuid = g.id;
+		}
+	}
+
+	groups = groups.concat(reclaimed);
+	archivedGroups = archivedGroups.filter(g => !tabGroupIds.has(g.id));
+	await saveGroups();
+
+	// Restore active group for this window
+	const activeId = await getActiveId(window.id);
+	if (activeId && tabGroupIds.has(activeId)) {
+		core.toggleVisibleTabs(window.id, activeId);
+	} else if (reclaimed.length > 0) {
+		reclaimed.sort((a, b) => b.lastAccessed - a.lastAccessed);
+		await setActiveId(window.id, reclaimed[0].id);
+		core.toggleVisibleTabs(window.id, reclaimed[0].id);
+	}
+}
+
+// ----
 
 export async function initialize() {
-	const windows = await browser.windows.getAll({});
+	// Load from persistent storage
+	const stored = await browser.storage.local.get([STORAGE_GROUPS, STORAGE_ARCHIVED]);
 
-	for (const window of windows) {
-		let windowGroups = await browser.sessions.getWindowValue(window.id, 'groups');
-
-		if (!windowGroups) continue;
-
-		for (let group of windowGroups) {
-			group.windowId = window.id;
-
+	if (stored[STORAGE_GROUPS]) {
+		groups = stored[STORAGE_GROUPS];
+		for (const group of groups) {
 			if (group.id > groupUuid) {
 				groupUuid = group.id;
 			}
 		}
+	}
 
-		if (windowGroups) {
-			groups = groups.concat(windowGroups);
+	if (stored[STORAGE_ARCHIVED]) {
+		archivedGroups = stored[STORAGE_ARCHIVED];
+		for (const group of archivedGroups) {
+			if (group.id > groupUuid) {
+				groupUuid = group.id;
+			}
 		}
 	}
 
+	// Reclaim archived groups for any restored windows
+	const windows = await browser.windows.getAll({populate: true});
+	const openWindowIds = new Set(windows.map(w => w.id));
+
+	for (const window of windows) {
+		await reclaimArchivedGroupsForWindow(window);
+	}
+
+	// Remove groups for windows that no longer exist (and weren't reclaimed)
+	groups = groups.filter(g => openWindowIds.has(g.windowId));
+
+	// Migrate from old per-window session storage (for users upgrading)
+	for (const window of windows) {
+		const windowHasGroups = groups.some(g => g.windowId === window.id);
+		if (!windowHasGroups) {
+			let oldGroups = await browser.sessions.getWindowValue(window.id, 'groups');
+			if (oldGroups && oldGroups.length > 0) {
+				for (const group of oldGroups) {
+					group.windowId = window.id;
+					if (group.id > groupUuid) groupUuid = group.id;
+				}
+				groups = groups.concat(oldGroups);
+			}
+		}
+	}
+
+	// Clean up archived groups that are too old (older than 7 days)
+	const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+	archivedGroups = archivedGroups.filter(g => (g.lastAccessed || 0) > weekAgo);
+
+	// Save everything back
+	await saveGroups();
+
+	// Migrate active groups from old sessions storage
+	for (const window of windows) {
+		const existingActive = await getActiveId(window.id);
+		if (existingActive === undefined || existingActive === null) {
+			const oldActive = await browser.sessions.getWindowValue(window.id, 'activeGroup');
+			if (oldActive) {
+				await setActiveId(window.id, oldActive);
+			}
+		}
+	}
+
+	// Set up listeners
 	browser.windows.onCreated.addListener(windowCreated);
-	browser.windows.onRemoved.addListener(windowId => {
+	browser.windows.onRemoved.addListener(async(windowId) => {
+		const removedGroups = groups.filter(group => group.windowId == windowId);
+		if (removedGroups.length > 0) {
+			archivedGroups = archivedGroups.concat(removedGroups);
+		}
 		groups = groups.filter(group => group.windowId != windowId);
+		await saveGroups();
 	});
 }
 
@@ -88,6 +188,52 @@ export async function initialize() {
 function windowCreated(window) {
 	if (!backup.opening) {
 		create({}, window.id);
+
+		// Try to reclaim archived groups after a short delay
+		// (tabs may still be restoring, give them time to appear)
+		setTimeout(async () => {
+			try {
+				const existingGroups = await query({windowId: window.id});
+				if (existingGroups.length > 1) return; // already has groups beyond the default
+
+				const tabs = await browser.tabs.query({windowId: window.id});
+				const tabGroupIds = new Set();
+
+				for (const tab of tabs) {
+					try {
+						const groupId = await addon_tabs.getGroupId(tab.id);
+						if (groupId !== undefined && groupId !== null && groupId !== -1) {
+							tabGroupIds.add(groupId);
+						}
+					} catch (e) {}
+				}
+
+				if (tabGroupIds.size === 0) return;
+
+				const matchingArchived = archivedGroups.filter(g => tabGroupIds.has(g.id));
+				if (matchingArchived.length === 0) return;
+
+				// This is likely a restored window — reclaim its groups
+				await reclaimArchivedGroupsForWindow(window);
+
+				// Remove the default group if empty
+				const defaultGroup = groups.find(g => g.windowId === window.id && existingGroups.map(eg => eg.id).includes(g.id));
+				if (defaultGroup) {
+					const defaultTabs = await browser.tabs.query({windowId: window.id});
+					let defaultTabCount = 0;
+					for (const tab of defaultTabs) {
+						const gid = await addon_tabs.getGroupId(tab.id);
+						if (gid === defaultGroup.id) defaultTabCount++;
+					}
+					if (defaultTabCount === 0) {
+						groups = groups.filter(g => g.id !== defaultGroup.id);
+						await saveGroups();
+					}
+				}
+			} catch (error) {
+				console.log('Error in windowCreated reclaim:', error);
+			}
+		}, 500);
 	}
 }
 
