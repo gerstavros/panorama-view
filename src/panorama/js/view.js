@@ -19,7 +19,8 @@ export let options = {
 	themeOverride: false,
 	listView:      false,
 	activeTabOutlineWidth: 2,
-	activeTabOutlineColor: '#45a1ff'
+	activeTabOutlineColor: '#45a1ff',
+	activeTabOutlineUseThemeColor: true
 };
 
 document.addEventListener('DOMContentLoaded', async() => {
@@ -44,6 +45,9 @@ document.addEventListener('DOMContentLoaded', async() => {
 		if (!/^#[0-9A-F]{6}$/i.test(options.activeTabOutlineColor)) {
 			options.activeTabOutlineColor = '#45a1ff';
 		}
+	}
+	if (storage.hasOwnProperty('activeTabOutlineUseThemeColor')) {
+		options.activeTabOutlineUseThemeColor = !!storage.activeTabOutlineUseThemeColor;
 	}
 	// ----
 
@@ -101,6 +105,10 @@ document.addEventListener('DOMContentLoaded', async() => {
 				}
 				if (message.data.hasOwnProperty('activeTabOutlineColor')) {
 					options.activeTabOutlineColor = message.data.activeTabOutlineColor;
+					applyOutlineStyles();
+				}
+				if (message.data.hasOwnProperty('activeTabOutlineUseThemeColor')) {
+					options.activeTabOutlineUseThemeColor = message.data.activeTabOutlineUseThemeColor;
 					applyOutlineStyles();
 				}
 				break;
@@ -180,9 +188,13 @@ document.addEventListener('DOMContentLoaded', async() => {
 
 
 export function applyOutlineStyles() {
+	const outlineColor = options.activeTabOutlineUseThemeColor
+		? 'var(--color-tab-active, #45a1ff)'
+		: options.activeTabOutlineColor;
+
 	const style = `
 		.tab.active .container {
-			outline: ${options.activeTabOutlineWidth}px solid ${options.activeTabOutlineColor} !important;
+			outline: ${options.activeTabOutlineWidth}px solid ${outlineColor} !important;
 		}
 	`;
 

@@ -138,15 +138,25 @@ document.addEventListener('DOMContentLoaded', async() => {
 	const outlineWidthInput = document.getElementById('activeTabOutlineWidth');
 	const outlineWidthOutput = document.getElementById('activeTabOutlineWidthValue');
 	const outlineColorInput = document.getElementById('activeTabOutlineColor');
+	const outlineUseThemeInput = document.getElementById('activeTabOutlineUseThemeColor');
 	const resetColorButton = document.getElementById('resetOutlineColor');
 
 	// Load stored values or defaults
 	const outlineWidth = storage.hasOwnProperty('activeTabOutlineWidth') ? storage.activeTabOutlineWidth : 2;
 	const outlineColor = storage.hasOwnProperty('activeTabOutlineColor') ? storage.activeTabOutlineColor : '#45a1ff';
+	const outlineUseTheme = storage.hasOwnProperty('activeTabOutlineUseThemeColor') ? storage.activeTabOutlineUseThemeColor : true;
 
 	outlineWidthInput.value = outlineWidth;
 	outlineWidthOutput.textContent = outlineWidth + 'px';
 	outlineColorInput.value = outlineColor;
+	outlineUseThemeInput.checked = outlineUseTheme;
+
+	// Update color picker enabled state
+	function updateColorPickerDisabled() {
+		outlineColorInput.disabled = outlineUseThemeInput.checked;
+		resetColorButton.disabled = outlineUseThemeInput.checked;
+	}
+	updateColorPickerDisabled();
 
 	// Width change handler
 	outlineWidthInput.addEventListener('input', async(e) => {
@@ -159,6 +169,17 @@ document.addEventListener('DOMContentLoaded', async() => {
 		});
 	});
 
+	// Theme color toggle
+	outlineUseThemeInput.addEventListener('change', async(e) => {
+		const useTheme = e.target.checked;
+		updateColorPickerDisabled();
+		await browser.storage.local.set({activeTabOutlineUseThemeColor: useTheme});
+		browser.runtime.sendMessage({
+			event: 'addon.options.onUpdated',
+			data: {activeTabOutlineUseThemeColor: useTheme}
+		});
+	});
+
 	// Color change handler
 	outlineColorInput.addEventListener('input', async(e) => {
 		await browser.storage.local.set({activeTabOutlineColor: e.target.value});
@@ -168,22 +189,22 @@ document.addEventListener('DOMContentLoaded', async() => {
 		});
 	});
 
-	// Reset color button
+	// Reset button: fallback to theme color and default width
 	resetColorButton.addEventListener('click', async() => {
 		const defaultWidth = 2;
-		const defaultColor = '#45a1ff';
 		outlineWidthInput.value = defaultWidth;
 		outlineWidthOutput.textContent = defaultWidth + 'px';
-		outlineColorInput.value = defaultColor;
+		outlineUseThemeInput.checked = true;
+		updateColorPickerDisabled();
 		await browser.storage.local.set({
 			activeTabOutlineWidth: defaultWidth,
-			activeTabOutlineColor: defaultColor
+			activeTabOutlineUseThemeColor: true
 		});
 		browser.runtime.sendMessage({
 			event: 'addon.options.onUpdated',
 			data: {
 				activeTabOutlineWidth: defaultWidth,
-				activeTabOutlineColor: defaultColor
+				activeTabOutlineUseThemeColor: true
 			}
 		});
 	});

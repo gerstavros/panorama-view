@@ -53,6 +53,9 @@
 	"optionActiveTabOutlineWidth": {
 		"message": "Active tab outline width"
 	},
+	"optionActiveTabOutlineUseThemeColor": {
+		"message": "\u30c6\u30fc\u30de\u306e\u8272\u3092\u4f7f\u7528"
+	},
 	"optionActiveTabOutlineColor": {
 		"message": "Active tab outline color"
 	},
