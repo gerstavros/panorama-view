@@ -110,7 +110,12 @@ export async function initialize() {
 	const openWindowIds = new Set(windows.map(w => w.id));
 
 	for (const window of windows) {
-		await reclaimArchivedGroupsForWindow(window, true);
+		// Only reclaim for windows that don't already have groups
+		// (archived groups are for restored windows, not normal restart)
+		const hasGroups = groups.some(g => g.windowId === window.id);
+		if (!hasGroups) {
+			await reclaimArchivedGroupsForWindow(window, true);
+		}
 	}
 
 	// Remove groups for windows that no longer exist (and weren't reclaimed)
@@ -176,9 +181,9 @@ function windowCreated(window) {
 				if (!reclaimed || reclaimed.length === 0) return;
 
 				// Remove the default group (empty) that was created above
-				const [reclaimedId] = reclaimed.map(g => g.id);
+				const reclaimedIds = reclaimed.map(g => g.id);
 				const defaultGroup = groups.find(g => {
-					return g.windowId === window.id && !reclaimedId.includes(g.id);
+					return g.windowId === window.id && !reclaimedIds.includes(g.id);
 				});
 				if (defaultGroup) {
 					const defaultTabs = await browser.tabs.query({windowId: window.id});
