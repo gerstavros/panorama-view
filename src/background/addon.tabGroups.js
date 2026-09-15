@@ -146,13 +146,14 @@ async function tryRestoreFromStorage(window) {
 
 	const matchedIds = new Set(matched.map(g => g.id));
 
-	// If tabs all have the same groupId (likely overwritten by created() handler),
-	// try URL+cookieStoreId matching as fallback
-	if (tabGroupIds.size === 1 && stored.pvUrlMap) {
+	// If URL mapping is available, try URL+cookieStoreId matching as fallback
+	// for any groups that couldn't be matched by direct groupId.
+	// This handles the case where created() handler overwrote some tabs' groupIds.
+	if (stored.pvUrlMap) {
 		const urlMatchedGroupIds = new Set();
-		const [currentGid] = tabGroupIds;
 
 		for (const tab of tabs) {
+			const currentGid = await addon_tabs.getGroupId(tab.id);
 			const match = stored.pvUrlMap.find(m =>
 				m.url === tab.url &&
 				m.cookieStoreId === tab.cookieStoreId &&
@@ -165,29 +166,29 @@ async function tryRestoreFromStorage(window) {
 		}
 
 		if (urlMatchedGroupIds.size > 0) {
-			// Try to find these groups in pvGroups
 			if (stored.pvGroups && stored.pvGroups.length > 0) {
 				const urlMatched = stored.pvGroups.filter(g => urlMatchedGroupIds.has(g.id) && !matchedIds.has(g.id));
 				for (const g of urlMatched) {
 					g.windowId = window.id;
 					if (g.id > groupUuid) groupUuid = g.id;
+					matchedIds.add(g.id);
 				}
 				matched = matched.concat(urlMatched);
 
-				// Override tab groupIds with correct ones
+				// Override tab groupIds with correctly matched ones
 				for (const tab of tabs) {
+					const currentGid = await addon_tabs.getGroupId(tab.id);
 					const match = stored.pvUrlMap.find(m =>
 						m.url === tab.url &&
 						m.cookieStoreId === tab.cookieStoreId &&
 						m.groupId !== undefined && m.groupId !== null && m.groupId !== -1 &&
-						m.groupId !== currentGid
+						m.groupId !== currentGid &&
+						urlMatchedGroupIds.has(m.groupId)
 					);
 					if (match) {
 						await addon_tabs.setGroupId(tab.id, match.groupId);
 					}
 				}
-
-				for (const gid of urlMatchedGroupIds) matchedIds.add(gid);
 			}
 		}
 	}
