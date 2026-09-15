@@ -43,6 +43,14 @@ async function created(tab) {
 		const groupsExists = groups.find(group => group.id == tab.groupId);
 
 		if (!groupsExists) {
+			// Save the original groupId before overwriting — needed by
+			// tryRestoreFromStorage for window-restore recovery
+			if (tab.groupId !== undefined && tab.groupId !== null && tab.groupId !== -1) {
+				const pending = await browser.storage.local.get('pvPendingGids');
+				const map = pending.pvPendingGids || {};
+				map[String(tab.id)] = tab.groupId;
+				await browser.storage.local.set({ pvPendingGids: map });
+			}
 			tab.groupId = undefined;
 			for (let delay = 5; tab.groupId == undefined && delay <= 160; delay *= 2) {
 				tab.groupId = await addon.tabGroups.getActiveId(tab.windowId);
