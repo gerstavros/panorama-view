@@ -1,3 +1,4 @@
+
 'use strict';
 
 import {addon} from './addon.js';
@@ -25,7 +26,7 @@ export async function create(appId) {
 
 	for (const window of windows) {
 
-		const groups = await addon.tabGroups.query({windowId: window.id});
+		const groups = await browser.sessions.getWindowValue(window.id, 'groups');
 		if (!groups) continue;
 
 		groups.sort((a, b) => {
@@ -110,11 +111,10 @@ export async function open(backup) {
 	for (const _window of backup.windows) {
 
 		const window = await browser.windows.create({});
-
 		const firstTabId = window.tabs[0].id;
 
-		for (const _tab of _window.pinnedTabs) {
-			await createTab(_tab, window.id, -1);
+		for (const tab of _window.pinnedTabs) {
+			await createTab(tab, window.id, -1);
 		}
 
 		let z = 0;
@@ -205,3 +205,4 @@ async function autoBackup() {
 
 	browser.storage.local.set(storage);
 }
+
