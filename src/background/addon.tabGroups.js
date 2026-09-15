@@ -79,7 +79,7 @@ export async function initialize() {
 		'pvArchivedGroups', 'pvActiveGroups', 'pvTabGroupMap', 'pvArchivedTabData'
 	]);
 
-	const windows = await browser.windows.getAll({});
+	const windows = await browser.windows.getAll({populate: true});
 
 	for (const window of windows) {
 		let windowGroups = await browser.sessions.getWindowValue(window.id, 'groups');
@@ -102,6 +102,52 @@ export async function initialize() {
 
 		if (windowGroups) {
 			groups = groups.concat(windowGroups);
+		}
+	}
+
+	// Second pass: check if any tabs have groupIds without matching groups
+	// (sessions may have partial or corrupted data).
+	// This handles the case where some groups were lost from sessions
+	// but the tabs still reference them.
+	for (const window of windows) {
+		const existingIds = new Set(groups.filter(g => g.windowId === window.id).map(g => g.id));
+		const missingIds = new Set();
+
+		for (const tab of window.tabs) {
+			const gid = await addon_tabs.getGroupId(tab.id);
+			if (gid !== undefined && gid !== null && gid !== -1 && !existingIds.has(gid)) {
+				missingIds.add(gid);
+			}
+		}
+
+		if (missingIds.size === 0) continue;
+
+		// Try to find missing groups in persistent storage
+		const stored = await browser.storage.local.get('pvGroups');
+		if (stored.pvGroups) {
+			const recovered = stored.pvGroups.filter(g => missingIds.has(g.id));
+			if (recovered.length > 0) {
+				for (const g of recovered) {
+					g.windowId = window.id;
+					if (g.id > groupUuid) groupUuid = g.id;
+				}
+				groups = groups.concat(recovered);
+			}
+		}
+
+		// For any still-missing groupIds, create minimal groups
+		const stillMissing = [...missingIds].filter(id => !groups.some(g => g.windowId === window.id && g.id === id));
+		for (const gid of stillMissing) {
+			const group = {
+				cookieStoreId:  'firefox-default',
+				id:             gid,
+				sessionStorage: {},
+				title:          browser.i18n.getMessage('defaultGroupName'),
+				windowId:       window.id,
+				lastAccessed:   Date.now()
+			};
+			groups.push(group);
+			if (gid > groupUuid) groupUuid = gid;
 		}
 	}
 
