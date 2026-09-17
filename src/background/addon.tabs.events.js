@@ -3,6 +3,7 @@
 
 import {addon} from './addon.js';
 import * as core from './core.js';
+import * as tabGroups from './addon.tabGroups.js';
 
 import * as backup from './backup.js';
 
@@ -36,30 +37,34 @@ async function created(tab) {
 
 	} else {
 		if (tab.groupId == undefined) {
-			tab.groupId = await addon.tabs.getGroupIdTimeout(tab.id, 100); // random timeout
+			tab.groupId = await addon.tabs.getGroupIdTimeout(tab.id, 100);
 		}
-		// check if group exists
-		const groups = await addon.tabGroups.query({windowId: tab.windowId});
-		const groupsExists = groups.find(group => group.id == tab.groupId);
 
-		if (!groupsExists) {
-			// Save the original groupId before overwriting — needed by
-			// tryRestoreFromStorage for window-restore recovery
-			if (tab.groupId !== undefined && tab.groupId !== null && tab.groupId !== -1) {
-				const pending = await browser.storage.local.get('pvPendingGids');
-				const map = pending.pvPendingGids || {};
-				map[String(tab.id)] = tab.groupId;
-				await browser.storage.local.set({ pvPendingGids: map });
+		// if tab has a valid groupId from session extData (restored window etc) ensure the group exists , don't overwrite with a fallback
+		if (tab.groupId !== undefined && tab.groupId !== null && tab.groupId !== -1) {
+			const group = await tabGroups.ensureGroupExists(tab.groupId, tab.windowId);
+			if (group) {
+				// keep the original groupId if group exists or was created
+				await addon.tabs.setGroupId(tab.id, tab.groupId);
+				addon.tabs.scheduleUrlMapRefresh();
+
+				const sending = browser.runtime.sendMessage({event: 'browser.tabs.onCreated', tab: tab});
+				      sending.catch(error => {});
+				return;
 			}
-			tab.groupId = undefined;
-			for (let delay = 5; tab.groupId == undefined && delay <= 160; delay *= 2) {
-				tab.groupId = await addon.tabGroups.getActiveId(tab.windowId);
-				if (tab.groupId == undefined) await sleep(delay);
-			}
+		}
+
+		// if no groupId from extData: assign to the active group
+		// For windows restored from "Recently Closed Windows" the windowCreated() handler re-assigns tabs using the archived group URL map
+		tab.groupId = undefined;
+		for (let delay = 5; tab.groupId == undefined && delay <= 160; delay *= 2) {
+			tab.groupId = await addon.tabGroups.getActiveId(tab.windowId);
+			if (tab.groupId == undefined) await sleep(delay);
 		}
 	}
 
 	await addon.tabs.setGroupId(tab.id, tab.groupId);
+	addon.tabs.scheduleUrlMapRefresh();
 
 	const sending = browser.runtime.sendMessage({event: 'browser.tabs.onCreated', tab: tab});
 	      sending.catch(error => {});
@@ -79,25 +84,27 @@ async function attached(tabId, attachInfo) {
 	// Check if the tab's group exists in the NEW window
 	// Firefox 148+ preserves session data when tabs move between windows (Bug 2002643 fix),
 	// so the tab may have a groupId from the old window that doesn't exist in the new window
-	let groupExistsInNewWindow = false;
 	if (tabGroupId != undefined && tabGroupId != -1) {
-		const groups = await addon.tabGroups.query({windowId: attachInfo.newWindowId});
-		groupExistsInNewWindow = groups.some(group => group.id == tabGroupId);
+		const group = await tabGroups.ensureGroupExists(tabGroupId, attachInfo.newWindowId);
+		if (group) {
+			await addon.tabs.setGroupId(tabId, tabGroupId);
+			addon.tabs.scheduleUrlMapRefresh();
+			return;
+		}
 	}
 
-	if (tabGroupId == undefined || !groupExistsInNewWindow) {
+	// assign to active group if no valid groupId of group create fails
+	let activeGroup = undefined;
 
-		let activeGroup = undefined;
+	for (let delay = 5; activeGroup == undefined && delay <= 160; delay *= 2) {
+		activeGroup = await addon.tabGroups.getActiveId(attachInfo.newWindowId);
+		if (activeGroup == undefined) await sleep(delay);
+	}
+	await addon.tabs.setGroupId(tabId, activeGroup);
+	addon.tabs.scheduleUrlMapRefresh();
 
-		for (let delay = 5; activeGroup == undefined && delay <= 160; delay *= 2) {
-			activeGroup = await addon.tabGroups.getActiveId(attachInfo.newWindowId);
-			if (activeGroup == undefined) await sleep(delay);
-		}
-		await addon.tabs.setGroupId(tabId, activeGroup);
-
-		if (!(panoramaViewTab && panoramaViewTab.active)) {
-			browser.tabs.show(tabId);
-		}
+	if (!(panoramaViewTab && panoramaViewTab.active)) {
+		browser.tabs.show(tabId);
 	}
 }
 
@@ -110,9 +117,11 @@ async function updated(tabId, changeInfo, tab) {
 		if (changeInfo.pinned == true) {
 			tab.groupId = -1;
 			addon.tabs.setGroupId(tabId, tab.groupId);
+			addon.tabs.scheduleUrlMapRefresh();
 		} else {
 			const activeGroupId = await addon.tabGroups.getActiveId(tab.windowId);
 			addon.tabs.setGroupId(tabId, activeGroupId);
+			addon.tabs.scheduleUrlMapRefresh();
 
 			const panoramaViewTab = await core.getPanoramaViewTab();
 
@@ -120,6 +129,9 @@ async function updated(tabId, changeInfo, tab) {
 				browser.tabs.hide(tabId);
 			}
 		}
+	} else if (changeInfo.hasOwnProperty('url')) {
+		// tab navigated — keep the URL→groupId map in sync
+		addon.tabs.scheduleUrlMapRefresh();
 	}
 
 	if (tab.groupId == undefined) {

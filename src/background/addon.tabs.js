@@ -28,6 +28,53 @@ export async function getGroupIdTimeout(tabId, timeout) {
 	return groupId;
 }
 
+// ----
+// Persistent URL→groupId mapping.
+//
+// getTabValue() is unreliable for tabs restored from a previous session or a
+// closed window, so we mirror each tab's group membership (keyed by URL +
+// cookieStoreId) into browser.storage.local. This snapshot is built from live
+// tabs only, while getTabValue() still returns valid data, and is later used
+// by windowCreated()/created() to recover groups after a window is restored.
+// ----
+
+async function rebuildUrlMap() {
+	const allWindows = await browser.windows.getAll({populate: true});
+	const urlMap = [];
+
+	for (const w of allWindows) {
+		for (const tab of w.tabs) {
+			const groupId = await getGroupId(tab.id);
+			if (groupId === undefined || groupId === null || groupId === -1) continue;
+			if (!tab.url || !tab.url.startsWith('http')) continue;
+			urlMap.push({
+				url:           tab.url,
+				cookieStoreId: tab.cookieStoreId,
+				groupId:       groupId
+			});
+		}
+	}
+
+	await browser.storage.local.set({ pvUrlMap: urlMap });
+}
+
+let urlMapTimer = null;
+
+export function scheduleUrlMapRefresh() {
+	if (urlMapTimer) clearTimeout(urlMapTimer);
+	urlMapTimer = setTimeout(async () => {
+		urlMapTimer = null;
+		try { await rebuildUrlMap(); } catch (e) {}
+	}, 300);
+}
+
+export async function findGroupIdByUrl(url, cookieStoreId) {
+	const stored = await browser.storage.local.get('pvUrlMap');
+	if (!stored.pvUrlMap || !Array.isArray(stored.pvUrlMap)) return undefined;
+	const match = stored.pvUrlMap.find(entry => entry.url === url && entry.cookieStoreId === cookieStoreId);
+	return match ? match.groupId : undefined;
+}
+
 
 export async function create(info) {
 
@@ -52,6 +99,7 @@ export async function create(info) {
 
 	setGroupId(tab.id, groupId);
 	tab.groupId = groupId;
+	scheduleUrlMapRefresh();
 
 	return tab;
 }
@@ -107,6 +155,8 @@ export async function move(tabIds, info) {
 			tab.groupId = await getGroupId(tab.id);
 		}));
 	}
+
+	scheduleUrlMapRefresh();
 
 	return tabs;
 }

@@ -31,21 +31,39 @@ async function salvageGrouplessTabs() {
 	const windows = await browser.windows.getAll({populate: true});
 
 	for (const window of windows) {
-		const groups = await addon.tabGroups.query({windowId: window.id});
-
 		for (const tab of window.tabs) {
 
 			if (tab.pinned) {
 				addon.tabs.setGroupId(tab.id, -1);
-			} else {
-				const tabGroupId = await addon.tabs.getGroupId(tab.id);
+				continue;
+			}
 
-				if (tabGroupId != -1) {
-					const tabGroupExists = groups.find((tabGroup) => { return tabGroup.id == tabGroupId; });
-					if (!tabGroupExists) {
-						const activeGroup = await addon.tabGroups.getActiveId(tab.windowId);
-						addon.tabs.setGroupId(tab.id, activeGroup);
+			const tabGroupId = await addon.tabs.getGroupId(tab.id);
+
+			if (tabGroupId === undefined || tabGroupId === null || tabGroupId === -1) {
+				// Try URL matching from pvUrlMap (handles restored windows)
+				const matchedGroupId = await addon.tabs.findGroupIdByUrl(tab.url, tab.cookieStoreId);
+				if (matchedGroupId !== undefined && matchedGroupId !== null && matchedGroupId !== -1) {
+					const group = await addon.tabGroups.ensureGroupExists(matchedGroupId, tab.windowId);
+					if (group) {
+						addon.tabs.setGroupId(tab.id, matchedGroupId);
+						continue;
 					}
+				}
+				const activeGroup = await addon.tabGroups.getActiveId(tab.windowId);
+				if (activeGroup !== undefined) {
+					addon.tabs.setGroupId(tab.id, activeGroup);
+				}
+				continue;
+			}
+
+			// tab has a groupId — ensure its group exists (restore from pvGroups if needed)
+			const group = await addon.tabGroups.ensureGroupExists(tabGroupId, tab.windowId);
+			if (!group) {
+				// Could not create the group — reassign to active group
+				const activeGroup = await addon.tabGroups.getActiveId(tab.windowId);
+				if (activeGroup !== undefined) {
+					addon.tabs.setGroupId(tab.id, activeGroup);
 				}
 			}
 		}

@@ -15,7 +15,7 @@ function newGroupId() {
 	return groupUuid += 1;
 }
 
-async function saveGroups() {
+export async function saveGroups() {
 	const windows = await browser.windows.getAll({});
 
 	await Promise.all(windows.map(async(window) => {
@@ -28,22 +28,10 @@ async function saveGroups() {
 		await browser.sessions.setWindowValue(window.id, 'groups', windowGroups);
 	}));
 
-	// Also mirror to persistent storage (survives window close/restore)
-	// Include a URL→groupId mapping as fallback for window restore
-	const urlMap = [];
-	const allWindows = await browser.windows.getAll({populate: true});
-	for (const w of allWindows) {
-		for (const tab of w.tabs) {
-			const groupId = await addon_tabs.getGroupId(tab.id);
-			urlMap.push({
-				url:           tab.url,
-				cookieStoreId: tab.cookieStoreId,
-				groupId:       groupId
-			});
-		}
-	}
-
-	await browser.storage.local.set({ pvGroups: groups, pvUrlMap: urlMap });
+	// Mirror group metadata (title, rect/sessionStorage, etc.) to persistent
+	// storage so it survives window close/restore. Tab→group membership is
+	// mirrored separately as pvUrlMap (see addon.tabs.js).
+	await browser.storage.local.set({ pvGroups: groups });
 }
 
 function sanitizeGroup(group) {
@@ -73,213 +61,264 @@ export async function getActiveId(windowId) {
 }
 
 
+
+
+// Ensure that a group with the given ID exists for the given window.
+// If already in memory, returns it. Otherwise tries to restore from
+// persistent storage (pvGroups mirror). If still not found, creates a
+// minimal group on the fly.
+export async function ensureGroupExists(groupId, windowId) {
+	if (groupId === undefined || groupId === null || groupId === -1) return null;
+
+	let unlock = await groupLock.lock();
+	let existing = groups.find(g => g.id === groupId && g.windowId === windowId);
+	if (existing) {
+		await unlock();
+		return existing;
+	}
+	await unlock();
+
+	// Try persistent storage
+	const stored = await browser.storage.local.get('pvGroups');
+	if (stored.pvGroups) {
+		const found = stored.pvGroups.find(g => g.id === groupId);
+		if (found) {
+			unlock = await groupLock.lock();
+			let recheck = groups.find(g => g.id === groupId && g.windowId === windowId);
+			if (recheck) {
+				await unlock();
+				return recheck;
+			}
+			const clone = JSON.parse(JSON.stringify(found));
+			clone.windowId = windowId;
+			groups.push(clone);
+			if (clone.id > groupUuid) groupUuid = clone.id;
+			await saveGroups();
+			await unlock();
+			return clone;
+		}
+	}
+
+	// Try archived groups (windows closed during this session) and reclaim
+	const archivedStore = await browser.storage.local.get('pvArchivedGroups');
+	if (archivedStore.pvArchivedGroups) {
+		const found = archivedStore.pvArchivedGroups.find(g => g.id === groupId);
+		if (found) {
+			unlock = await groupLock.lock();
+			let recheck = groups.find(g => g.id === groupId && g.windowId === windowId);
+			if (recheck) {
+				await unlock();
+				return recheck;
+			}
+			const clone = JSON.parse(JSON.stringify(found));
+			clone.windowId = windowId;
+			groups.push(clone);
+			if (clone.id > groupUuid) groupUuid = clone.id;
+			const remaining = archivedStore.pvArchivedGroups.filter(g => g.id !== groupId);
+			await browser.storage.local.set({ pvArchivedGroups: remaining });
+			await saveGroups();
+			await unlock();
+			return clone;
+		}
+	}
+
+	// Create minimal group as last resort
+	unlock = await groupLock.lock();
+	let recheck = groups.find(g => g.id === groupId && g.windowId === windowId);
+	if (recheck) {
+		await unlock();
+		return recheck;
+	}
+	const group = {
+		cookieStoreId:  'firefox-default',
+		id:             groupId,
+		sessionStorage: {},
+		title:          browser.i18n.getMessage('defaultGroupName'),
+		windowId:       windowId,
+		lastAccessed:   Date.now()
+	};
+	groups.push(group);
+	if (groupId > groupUuid) groupUuid = groupId;
+	await saveGroups();
+	await unlock();
+	return group;
+}
+
+// Find a groupId in a set of archived (closed-window) groups by tab URL.
+function matchArchivedUrl(archived, url) {
+	const found = archived.find(g => g.tabUrls && g.tabUrls.includes(url));
+	return found ? found.id : undefined;
+}
+
+// When a window is closed, move its groups (with their tab URLs) into the
+// archive so they can be reclaimed if the window is later restored.
+async function archiveRemovedGroups(removedGroups) {
+	const stored = await browser.storage.local.get('pvUrlMap');
+	const urlMap = stored.pvUrlMap || [];
+
+	const clones = removedGroups.map(group => {
+		const clone = JSON.parse(JSON.stringify(group));
+		clone.tabUrls = urlMap
+			.filter(entry => entry.groupId === group.id)
+			.map(entry => entry.url);
+		return clone;
+	});
+
+	const arch = await browser.storage.local.get('pvArchivedGroups');
+	const archived = (arch.pvArchivedGroups || []).filter(g => !clones.some(c => c.id === g.id));
+	archived.push(...clones);
+	await browser.storage.local.set({ pvArchivedGroups: archived });
+}
+
 export async function initialize() {
-	// Clean up corrupted storage keys from previous buggy versions
+	// clean up any storage keys that might be corrupted; archived groups only
+	// make sense within the current session (Recently Closed Windows)
 	await browser.storage.local.remove([
-		'pvArchivedGroups', 'pvActiveGroups', 'pvTabGroupMap', 'pvArchivedTabData'
+		'pvArchivedGroups', 'pvActiveGroups', 'pvTabGroupMap', 'pvArchivedTabData', 'pvPendingGids'
 	]);
 
 	const windows = await browser.windows.getAll({populate: true});
 
+	// 1: load groups from sessions API (preserved by Firefox for open windows)
 	for (const window of windows) {
 		let windowGroups = await browser.sessions.getWindowValue(window.id, 'groups');
 
-		// If sessions has no groups (e.g. window was restored from history),
-		// try persistent storage mirror
 		if (!windowGroups || windowGroups.length === 0) {
-			windowGroups = await tryRestoreFromStorage(window);
+			const allGroupIds = new Set();
+			if (window.tabs) {
+				for (const tab of window.tabs) {
+					const gid = await addon_tabs.getGroupId(tab.id);
+					if (gid !== undefined && gid !== null && gid !== -1) {
+						allGroupIds.add(gid);
+					}
+				}
+			}
+			const stored = await browser.storage.local.get('pvGroups');
+			if (stored.pvGroups) {
+				windowGroups = stored.pvGroups.filter(g => allGroupIds.has(g.id));
+			}
 		}
 
 		if (!windowGroups) continue;
 
 		for (let group of windowGroups) {
 			group.windowId = window.id;
-
 			if (group.id > groupUuid) {
 				groupUuid = group.id;
 			}
 		}
 
-		if (windowGroups) {
-			groups = groups.concat(windowGroups);
+		groups = groups.concat(windowGroups);
+	}
+
+	// 2: ensure every tab has a matching group (restore from pvGroups if needed)
+	for (const window of windows) {
+		if (!window.tabs) continue;
+		for (const tab of window.tabs) {
+			const gid = await addon_tabs.getGroupId(tab.id);
+			if (gid !== undefined && gid !== null && gid !== -1) {
+				await ensureGroupExists(gid, window.id);
+			}
 		}
 	}
 
-	// Second pass: check if any tabs have groupIds without matching groups
-	// (sessions may have partial or corrupted data).
-	// This handles the case where some groups were lost from sessions
-	// but the tabs still reference them.
+	// Activate first group for each window
 	for (const window of windows) {
-		const existingIds = new Set(groups.filter(g => g.windowId === window.id).map(g => g.id));
-		const missingIds = new Set();
-
-		for (const tab of window.tabs) {
-			const gid = await addon_tabs.getGroupId(tab.id);
-			if (gid !== undefined && gid !== null && gid !== -1 && !existingIds.has(gid)) {
-				missingIds.add(gid);
-			}
+		const activeId = await getActiveId(window.id);
+		const winGroups = groups.filter(g => g.windowId === window.id);
+		if (!activeId && winGroups.length > 0) {
+			const latest = Math.max(...winGroups.map(g => g.id));
+			await setActiveId(window.id, latest);
 		}
+	}
 
-		if (missingIds.size === 0) continue;
-
-		// Try to find missing groups in persistent storage
-		const stored = await browser.storage.local.get('pvGroups');
-		if (stored.pvGroups) {
-			const recovered = stored.pvGroups.filter(g => missingIds.has(g.id));
-			if (recovered.length > 0) {
-				for (const g of recovered) {
-					g.windowId = window.id;
-					if (g.id > groupUuid) groupUuid = g.id;
-				}
-				groups = groups.concat(recovered);
-			}
-		}
-
-		// For any still-missing groupIds, create minimal groups
-		const stillMissing = [...missingIds].filter(id => !groups.some(g => g.windowId === window.id && g.id === id));
-		for (const gid of stillMissing) {
+	// 3: create default group for windows that still have none
+	// (runs BEFORE tab event listeners, so created() finds a valid active group)
+	for (const window of windows) {
+		const winGroups = groups.filter(g => g.windowId === window.id);
+		if (winGroups.length === 0) {
 			const group = {
 				cookieStoreId:  'firefox-default',
-				id:             gid,
+				id:             newGroupId(),
 				sessionStorage: {},
 				title:          browser.i18n.getMessage('defaultGroupName'),
 				windowId:       window.id,
 				lastAccessed:   Date.now()
 			};
 			groups.push(group);
-			if (gid > groupUuid) groupUuid = gid;
+			await setActiveId(window.id, group.id);
 		}
 	}
 
 	browser.windows.onCreated.addListener(windowCreated);
-	browser.windows.onRemoved.addListener(windowId => {
+	browser.windows.onRemoved.addListener(async (windowId) => {
+		const removedGroups = groups.filter(group => group.windowId == windowId);
+		if (removedGroups.length > 0) {
+			try { await archiveRemovedGroups(removedGroups); } catch (e) {}
+		}
 		groups = groups.filter(group => group.windowId != windowId);
 	});
 }
 
-
-// Try to restore groups for a window when sessions data is missing
-// (e.g. window restored from Recently Closed Windows with a new window ID).
-// First tries persistent pvGroups mirror; if that fails (e.g. corrupted data
-// from a previous version), reconstructs groups from tabs' own groupIds
-// (preserved by Firefox session restore as setTabValue extData).
-async function tryRestoreFromStorage(window) {
-	const tabs = await browser.tabs.query({windowId: window.id});
-	if (tabs.length === 0) return null;
-
-	// Collect current groupIds from tabs.
-	// If the created() handler overwrote a tab's original groupId, the
-	// original value was saved to pvPendingGids — use that instead.
-	const pendingStore = await browser.storage.local.get('pvPendingGids');
-	const pendingMap = pendingStore.pvPendingGids || {};
-
-	// Collect original groupIds (from pendingMap if available, else from sessions)
-	const tabGroupIds = new Set();
-	for (const tab of tabs) {
-		const savedOriginal = pendingMap[String(tab.id)];
-		if (savedOriginal !== undefined && savedOriginal !== null && savedOriginal !== -1) {
-			tabGroupIds.add(savedOriginal);
-		} else {
-			const groupId = await addon_tabs.getGroupId(tab.id);
-			if (groupId !== undefined && groupId !== null && groupId !== -1) {
-				tabGroupIds.add(groupId);
-			}
-		}
-	}
-
-	if (tabGroupIds.size === 0) return null;
-
-	// Override tab groupIds with the original values
-	for (const tab of tabs) {
-		const savedOriginal = pendingMap[String(tab.id)];
-		if (savedOriginal !== undefined && savedOriginal !== null && savedOriginal !== -1) {
-			await addon_tabs.setGroupId(tab.id, savedOriginal);
-		}
-	}
-
-	// Clean up pending map (used entries + stale older than 5 minutes)
-	const cutoff = Date.now() - 5 * 60 * 1000;
-	const fresh = {};
-	for (const [key, val] of Object.entries(pendingMap)) {
-		// Only keep entries for tabs NOT in this window
-		if (!tabs.some(t => String(t.id) === key)) {
-			fresh[key] = val;
-		}
-	}
-	await browser.storage.local.set({ pvPendingGids: fresh });
-
-	// Try to find matching groups from persistent storage mirror
-	const stored = await browser.storage.local.get(['pvGroups', 'pvUrlMap']);
-	let matched = [];
-
-	if (stored.pvGroups && stored.pvGroups.length > 0) {
-		matched = stored.pvGroups.filter(g => tabGroupIds.has(g.id));
-		for (const g of matched) {
-			g.windowId = window.id;
-			if (g.id > groupUuid) groupUuid = g.id;
-		}
-	}
-
-	const matchedIds = new Set(matched.map(g => g.id));
-
-
-
-	// For any unmatched groupId, create a minimal group on the fly
-	for (const gid of tabGroupIds) {
-		if (!matchedIds.has(gid)) {
-			const group = {
-				cookieStoreId:  'firefox-default',
-				id:             gid,
-				sessionStorage: {},
-				title:          browser.i18n.getMessage('defaultGroupName'),
-				windowId:       window.id,
-				lastAccessed:   Date.now()
-			};
-			matched.push(group);
-			if (gid > groupUuid) groupUuid = gid;
-		}
-	}
-
-	groups = groups.concat(matched);
-
-	// Restore active group
-	const allGroupIds = new Set(matched.map(g => g.id));
-	const activeId = await getActiveId(window.id);
-	if (activeId && allGroupIds.has(activeId)) {
-		core.toggleVisibleTabs(window.id, activeId);
-	} else if (allGroupIds.size > 0) {
-		const latestId = Math.max(...allGroupIds);
-		await setActiveId(window.id, latestId);
-		core.toggleVisibleTabs(window.id, latestId);
-	}
-
-	return matched;
-}
-
-
 function windowCreated(window) {
-	if (!backup.opening) {
-		// Run restore BEFORE creating default group, so that the created()
-		// handler for restored tabs finds the correct groups in the array.
-		setTimeout(async () => {
-			try {
-				const reclaimed = await tryRestoreFromStorage(window);
+	if (backup.opening) return;
 
-				if (reclaimed && reclaimed.length > 0) {
-					// Groups were restored
-					return;
-				}
+	// Authoritative recovery for a newly created/restored window. Runs after
+	// the per-tab created() handlers so it can correct any fallback assignments.
+	// Recovery order per tab: archived closed-window groups (URL) → extData →
+	// active group.
+	setTimeout(async () => {
+		try {
+			const tabs = await browser.tabs.query({windowId: window.id});
 
-				// No restored groups: create a default group for this window
-				const existing = await query({windowId: window.id});
-				if (existing.length === 0) {
-					await create({}, window.id);
+			// Snapshot the archive once so that reclaiming a group during the
+			// loop (ensureGroupExists removes it from storage) doesn't affect
+			// URL matching for the remaining tabs of the same group.
+			const archivedStore = await browser.storage.local.get('pvArchivedGroups');
+			const archived = archivedStore.pvArchivedGroups || [];
+
+			for (const tab of tabs) {
+				if (tab.pinned) continue;
+
+				// Prefer the archive (closed-window URL map) over extData: for
+				// windows restored from "Recently Closed Windows" the created()
+				// handler already wrote a fallback groupId, which we must
+				// override with the original group.
+				let gid = matchArchivedUrl(archived, tab.url);
+				if (gid === undefined || gid === null || gid === -1) {
+					gid = await addon_tabs.getGroupId(tab.id);
 				}
-			} catch (error) {
-				console.log('Error in windowCreated:', error);
+				if (gid === undefined || gid === null || gid === -1) continue;
+
+				await ensureGroupExists(gid, window.id);
+				await addon_tabs.setGroupId(tab.id, gid);
 			}
-		}, 50);
-	}
+
+			// assign any remaining groupless tabs to the active group
+			for (const tab of tabs) {
+				if (tab.pinned) continue;
+				const gid = await addon_tabs.getGroupId(tab.id);
+				if (gid === undefined || gid === null || gid === -1) {
+					const active = await getActiveId(window.id);
+					if (active !== undefined) {
+						await addon_tabs.setGroupId(tab.id, active);
+					}
+				}
+			}
+
+			const activeId = await getActiveId(window.id);
+			const winGroups = groups.filter(g => g.windowId === window.id);
+			if (!activeId && winGroups.length > 0) {
+				const latest = Math.max(...winGroups.map(g => g.id));
+				await setActiveId(window.id, latest);
+			}
+			if (winGroups.length === 0) {
+				await create({}, window.id);
+			}
+		} catch (error) {
+			console.log('Error in windowCreated:', error);
+		}
+	}, 200);
 }
 
 
